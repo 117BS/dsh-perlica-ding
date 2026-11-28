@@ -124,6 +124,18 @@ async function call(ctx, method, url, body, headers) {
   return { status: res.statusCode, body: parsed }
 }
 
+// Hosts hand plugins a schemastery-resolved config; on 0.2.x the volume field
+// is volatile there, so apply() has to unwrap the accessor before re-validating.
+process.env.DSH_PERLICA_DING_STORE = mkdtempSync(join(tmpdir(), 'dsh-perlica-store-resolved-'))
+const ctxVolatile = makeCtx(100)
+const origGetVolatile = ctxVolatile.get
+ctxVolatile.get = (service) => (service === 'settings' ? undefined : origGetVolatile(service))
+apply(ctxVolatile, Config({ soundDir: dir, debounceMs: 100, volume: 42 }))
+const volatileState = await call(ctxVolatile, 'GET', '/perlica-ding/api/state')
+assert(volatileState.status === 200, 'a schemastery-resolved (volatile) config is accepted')
+assert(volatileState.body.volume === 42, `resolved config volume survives apply (got ${volatileState.body && volatileState.body.volume})`)
+delete process.env.DSH_PERLICA_DING_STORE
+
 console.log('settings bridge:')
 
 const ctx = makeCtx(100)
@@ -240,6 +252,135 @@ assert(captured.body.persistent === true, 'without settings the file tier still 
 const mem = await call(ctx2, 'POST', '/perlica-ding/api/volume', { volume: 20 })
 assert(mem.status === 200 && mem.body.volume === 20, 'volume write accepted without settings')
 assert(existsSync(join(storeDir2, 'volume.json')), 'no-settings fallback wrote to its own store dir')
+delete process.env.DSH_PERLICA_DING_STORE
+
+// --- DSH 0.2 settings forms ------------------------------------------------
+// SettingsForms (`describe`/`update`/`configure`) is what DSH 0.2.x exposes in
+// place of the old `register` provider; volume must round-trip through it.
+
+function makeFormsService(options) {
+  const state = {
+    revision: options.revision ?? 3,
+    value: { volume: options.volume },
+    user: { ...(options.user || {}) },
+    calls: [],
+    configured: null,
+    conflictOnce: options.conflictOnce === true,
+  }
+  const service = {
+    describe() {
+      return [{
+        ns: 'dsh-perlica-ding',
+        autoGenerate: true,
+        schema: { type: 'object' },
+        revision: state.revision,
+        applies: 'live',
+        value: { ...state.value },
+        base: { volume: 100 },
+        user: { ...state.user },
+      }]
+    },
+    async update(ns, patch, expected) {
+      state.calls.push({ ns, patch: { ...patch }, expected })
+      if (state.conflictOnce) {
+        state.conflictOnce = false
+        state.revision += 1
+        const error = new Error('settings namespace "' + ns + '" changed since it was read (expected revision ' + expected + ', now ' + state.revision + ')')
+        error.code = 'SETTINGS_CONFLICT'
+        throw error
+      }
+      if (expected !== state.revision) {
+        const error = new Error('settings namespace "' + ns + '" changed since it was read (expected revision ' + expected + ', now ' + state.revision + ')')
+        error.code = 'SETTINGS_CONFLICT'
+        throw error
+      }
+      if (typeof patch.volume === 'number') {
+        state.value.volume = patch.volume
+        state.user.volume = patch.volume
+      }
+      state.revision += 1
+    },
+    configure(presentation, owner) {
+      if (state.configured) throw new Error('Settings presentation is already configured for this plugin instance')
+      state.configured = { presentation, owner }
+      return () => { state.configured = null }
+    },
+  }
+  return { service, state }
+}
+
+function withForms(base, service) {
+  const orig = base.get
+  base.get = (svc) => (svc === 'settings' ? service : orig(svc))
+  base.fiber = { id: 'plugin-fiber' }
+  base.root = { loader: { await: () => Promise.resolve() } }
+  return base
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const formsStore = mkdtempSync(join(tmpdir(), 'dsh-perlica-store-forms-'))
+process.env.DSH_PERLICA_DING_STORE = formsStore
+const forms = makeFormsService({ volume: 70 })
+const ctxForms = withForms(makeCtx(100), forms.service)
+apply(ctxForms, Config({ soundDir: dir, debounceMs: 100, volume: 100 }))
+
+const formsState = await call(ctxForms, 'GET', '/perlica-ding/api/state')
+assert(formsState.status === 200, 'state reachable on a SettingsForms host')
+assert(formsState.body.volume === 70, `state reports the form volume over the config default (got ${formsState.body && formsState.body.volume})`)
+assert(formsState.body.persistent === true, 'forms host reports persistent')
+assert(forms.state.configured !== null, 'plugin registers its settings presentation once')
+assert(forms.state.configured.presentation.auto === false, 'generic form is suppressed in favour of the plugin page')
+assert(forms.state.configured.owner === ctxForms.fiber, 'presentation is owned by the plugin fiber')
+
+const formsWrite = await call(ctxForms, 'POST', '/perlica-ding/api/volume', { volume: 35 })
+assert(formsWrite.status === 200, 'volume write accepted on the forms host')
+assert(forms.state.calls.length === 1, 'exactly one settings update was issued')
+assert(forms.state.calls[0].ns === 'dsh-perlica-ding', 'update targets the plugin namespace')
+assert(forms.state.calls[0].patch.volume === 35, 'update carries the requested volume')
+assert(forms.state.calls[0].expected === 3, 'update carries the descriptor revision')
+assert(formsWrite.body.volume === 35, 'forms response echoes the stored volume')
+assert(formsWrite.body.persistent === true, 'forms response reports persistence')
+
+// A concurrent save bumps the revision under the request: one retry must win.
+const conflicted = makeFormsService({ volume: 70, conflictOnce: true })
+const ctxConflict = withForms(makeCtx(100), conflicted.service)
+apply(ctxConflict, Config({ soundDir: dir, debounceMs: 100, volume: 100 }))
+const retried = await call(ctxConflict, 'POST', '/perlica-ding/api/volume', { volume: 55 })
+assert(retried.status === 200, 'a revision conflict is retried and succeeds')
+assert(conflicted.state.calls.length === 2, 'conflict produced exactly one retry')
+assert(conflicted.state.calls[1].expected > conflicted.state.calls[0].expected, 'retry uses the fresh revision')
+assert(conflicted.state.value.volume === 55, 'retry stored the volume')
+
+// 0.2.1 wrote volume.json; the first boot on forms must migrate that value.
+const migrateStore = mkdtempSync(join(tmpdir(), 'dsh-perlica-store-migrate-'))
+writeFileSync(join(migrateStore, 'volume.json'), JSON.stringify({ volume: 45 }))
+process.env.DSH_PERLICA_DING_STORE = migrateStore
+const migrating = makeFormsService({ volume: 100 })
+const ctxMigrate = withForms(makeCtx(100), migrating.service)
+apply(ctxMigrate, Config({ soundDir: dir, debounceMs: 100, volume: 100 }))
+await sleep(5)
+assert(migrating.state.calls.length === 1, 'legacy file volume triggers one migration write')
+assert(migrating.state.calls[0].patch.volume === 45, `migration carries the legacy volume (got ${migrating.state.calls[0] && migrating.state.calls[0].patch.volume})`)
+await call(ctxMigrate, 'GET', '/perlica-ding/api/state')
+assert(migrating.state.value.volume === 45, 'migrated value lands in the form')
+
+// An explicit user value wins over the legacy file.
+const migrating2 = makeFormsService({ volume: 80, user: { volume: 80 } })
+const ctxMigrate2 = withForms(makeCtx(100), migrating2.service)
+apply(ctxMigrate2, Config({ soundDir: dir, debounceMs: 100, volume: 100 }))
+await sleep(5)
+assert(migrating2.state.calls.length === 0, 'explicit user volume suppresses the legacy migration')
+
+// A missing descriptor (plugin fiber not active yet) must not attempt writes.
+const notReady = { describe: () => [], update: async () => { throw new Error('should not run') }, configure: () => () => {} }
+const ctxNotReady = withForms(makeCtx(100), notReady)
+apply(ctxNotReady, Config({ soundDir: dir, debounceMs: 100, volume: 100 }))
+const notReadyState = await call(ctxNotReady, 'GET', '/perlica-ding/api/state')
+assert(notReadyState.status === 200, 'state works before the form entry appears')
+assert(notReadyState.body.volume === 100, 'fallback volume is the config default before the entry appears')
+const notReadyWrite = await call(ctxNotReady, 'POST', '/perlica-ding/api/volume', { volume: 10 })
+assert(notReadyWrite.status === 500, 'write before the entry exists fails loudly instead of silently dropping')
 delete process.env.DSH_PERLICA_DING_STORE
 
 console.log(failed === 0 ? '\nALL BRIDGE TESTS PASSED' : `\n${failed} TEST(S) FAILED`)

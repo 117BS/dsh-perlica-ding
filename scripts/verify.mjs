@@ -18,7 +18,8 @@ function assert(cond, label) {
   }
 }
 
-// --- sandbox: temp sound dir with dummy wav files (only existence matters) ---
+// --- sandbox: temp dirs, so a developer's real volume.json never leaks in ---
+process.env.DSH_PERLICA_DING_STORE = mkdtempSync(join(tmpdir(), 'dsh-perlica-store-'))
 const dir = mkdtempSync(join(tmpdir(), 'dsh-perlica-ding-'))
 for (const kind of ['plan', 'done', 'ask', 'fail']) {
   writeFileSync(join(dir, kind + '.wav'), 'not really audio, just a file')

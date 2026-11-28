@@ -107,10 +107,14 @@ Preview
 > 💡 **How it works**: the plugin rescales the WAV PCM samples directly (zero dependencies, cross-platform) and **never touches your system volume**. Scaled copies are cached in the system temp directory, computed once per volume.
 >
 > ⚠️ **Note**: non-PCM audio sources (rare) fall back to the original level.
+>
+> 💾 **Where it is stored**: on DSH 0.2.x the level lives in the plugin's own settings entry (written to the profile's `cordis.patch.yml`) and survives restarts; when upgrading from 0.1.x the legacy `~/.dsh/dsh-perlica-ding/volume.json` is migrated automatically on first boot.
 
 ## ⚙️ Advanced configuration
 
 The volume can also be set in config (as the **starting value**; anything chosen in the settings page wins). In the profile's `cordis.yml` or the user patch layer:
+
+> On DSH 0.2.x `volume` is a configurable plugin field, so settings-page edits are written straight back to the profile patch; the plugin's own settings page replaces the auto-generated generic form, so you never get two volume controls.
 
 ```yaml
 plugins:

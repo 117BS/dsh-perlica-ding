@@ -45,6 +45,8 @@ function readSamples(path) {
   return out
 }
 
+// Keep the plugin-owned store out of the developer's real profile.
+process.env.DSH_PERLICA_DING_STORE = mkdtempSync(join(tmpdir(), 'dsh-perlica-store-'))
 const dir = mkdtempSync(join(tmpdir(), 'dsh-perlica-vol-'))
 // Known samples: full-scale positive, half, silence, quarter negative, full negative
 const SOURCE = [32767, 16384, 0, -8192, -32768]

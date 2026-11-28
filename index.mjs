@@ -178,8 +178,13 @@ export const Config = z.object({
    * Playback volume in percent: 0 = silent, 100 = original sound level.
    * Implemented by rescaling the WAV PCM samples (no system-volume change,
    * no ffmpeg dependency). Non-PCM sources keep their original level.
+   *
+   * `volatile` lets DSH 0.2.x settings forms read and write the field: the
+   * service only exposes volatile fields to the settings page, so without it
+   * the namespace would never appear there and the plugin would have to keep
+   * its own file store.
    */
-  volume: z.number().min(0).max(100).default(100),
+  volume: z.number().min(0).max(100).default(100).volatile(),
   /**
    * Tool names that count as executing a task. Empty array = every tool
    * counts. Defaults to the built-in execution whitelist (DEFAULT_EXEC_TOOLS).
@@ -261,8 +266,34 @@ function foldPlanModeFromEvents(events) {
   return active
 }
 
+/** Unwrap a schemastery volatile accessor into its current plain value. */
+function unwrapVolatile(value) {
+  let current = value
+  for (let depth = 0; depth < 3; depth++) {
+    if (current === null || typeof current !== 'object' || typeof current.get !== 'function') break
+    try {
+      current = current.get()
+    } catch (error) {
+      return undefined
+    }
+  }
+  return current
+}
+
+/**
+ * Config as the host hands it in. The loader may already have resolved it once
+ * (tests do too), and a resolved `volume` is a cosmokit volatile accessor that
+ * the schema would reject on the second pass, so it is unwrapped first.
+ */
+function plainConfigInput(input) {
+  if (input === null || typeof input !== 'object') return input ?? {}
+  const volume = unwrapVolatile(input.volume)
+  if (volume === input.volume) return input
+  return { ...input, volume }
+}
+
 export function apply(ctx, config) {
-  const cfg = Config(config ?? {})
+  const cfg = Config(plainConfigInput(config ?? {}))
   const subprocess = ctx.get('subprocess')
   if (subprocess === undefined) return
   const agents = ctx.get('agents')
@@ -275,7 +306,8 @@ export function apply(ctx, config) {
 
   /**
    * Runtime-adjusted volume (in-memory fallback when nothing can persist);
-   * a registered settings namespace or the plugin-owned file takes precedence.
+   * a settings namespace, a settings form, or the plugin-owned file takes
+   * precedence, in that order.
    */
   let runtimeVolume = null
 
@@ -286,13 +318,19 @@ export function apply(ctx, config) {
    *
    * The host's settings service is not stable across DSH lines: 0.1.x exposes
    * a provider with `register`, while 0.2.x replaces the same service key with
-   * a forms implementation that has none. The service is therefore
-   * feature-detected, and a host without `register` falls back to the
-   * plugin-owned file below instead of silently losing the value.
+   * SettingsForms (`describe`/`update`/`configure`) that persists edits into
+   * the profile patch. The service is therefore feature-detected; a host with
+   * neither shape falls back to the plugin-owned file below instead of
+   * silently losing the value.
    */
   let volumeScope = null
   let fileVolume = null
   let fileVolumeLoaded = false
+  /** SettingsForms instance from DSH 0.2.x, when the host exposes one. */
+  let formsService = null
+  /** Last volume read from, or written into, the settings form. */
+  let formsVolume = null
+  let formsMigrationStarted = false
 
   const readFileVolume = () => {
     try {
@@ -324,18 +362,135 @@ export function apply(ctx, config) {
     console.error('[dsh-perlica-ding] persisting volume to ' + storeFile())
   }
 
+  const SETTINGS_NS = 'dsh-perlica-ding'
+  const clampVolume = (value) => Math.max(0, Math.min(100, Math.round(value)))
+
+  /** Config volume as a plain number (the schema exposes it as volatile). */
+  const configVolume = () => {
+    const value = unwrapVolatile(cfg.volume)
+    if (typeof value === 'number' && Number.isFinite(value)) return clampVolume(value)
+    return 100
+  }
+
+  /**
+   * The settings-form descriptor for this plugin, when the host lists one.
+   * Entries only appear once their plugin fiber is active, so this is null
+   * during boot and for a plugin whose namespace was never made volatile.
+   */
+  const describeForms = () => {
+    if (!formsService) return null
+    try {
+      const rows = formsService.describe()
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          if (row && row.ns === SETTINGS_NS) return row
+        }
+      }
+    } catch (error) { /* settings document mid-reload: fall through */ }
+    return null
+  }
+
+  /**
+   * Hide the generic form: this plugin ships its own settings page, which
+   * drives the same namespace through the HTTP bridge. The presentation is
+   * registered once per plugin instance, so failures are only logged.
+   */
+  const configureFormsPresentation = (service) => {
+    if (typeof service.configure !== 'function' || typeof ctx.fiber === 'undefined') return
+    try {
+      const disposer = service.configure({ auto: false }, ctx.fiber)
+      if (typeof disposer === 'function' && typeof ctx.effect === 'function') {
+        ctx.effect(() => disposer)
+      }
+    } catch (error) {
+      console.error('[dsh-perlica-ding] settings presentation configuration failed', error)
+    }
+  }
+
+  /** Run `fn` once the loader settles (its entries are active by then). */
+  const whenLoaderSettles = (fn) => {
+    const loader = ctx.root && ctx.root.loader
+    if (loader && typeof loader.await === 'function') {
+      Promise.resolve(loader.await()).then(fn, () => {})
+    } else {
+      setTimeout(fn, 0)
+    }
+  }
+
+  /**
+   * Carry a volume chosen before the form existed into the profile patch.
+   * DSH 0.2.1 kept the value in volume.json; once the user (or this
+   * migration) writes it into settings, `user` owns the field and the
+   * migration stops.
+   */
+  const migrateFileVolumeIntoForms = () => {
+    if (!formsService || formsMigrationStarted) return
+    formsMigrationStarted = true
+    const row = describeForms()
+    if (!row) return
+    if (row.user && Object.hasOwn(row.user, 'volume')) return
+    const stored = readFileVolume()
+    if (stored === null) return
+    const current = row.value && row.value.volume
+    if (typeof current === 'number' && Math.round(current) === stored) return
+    Promise.resolve()
+      .then(() => formsService.update(SETTINGS_NS, { volume: stored }, row.revision))
+      .then(() => {
+        formsVolume = stored
+        console.error('[dsh-perlica-ding] migrated volume ' + stored + ' from ' + storeFile() + ' into host settings')
+      })
+      .catch((error) => {
+        console.error('[dsh-perlica-ding] volume migration skipped: ' + (error && error.message ? error.message : error))
+      })
+  }
+
+  /** DSH 0.2.x: settings forms persist edits into the profile patch. */
+  const useFormsStore = (service) => {
+    formsService = service
+    configureFormsPresentation(service)
+    whenLoaderSettles(migrateFileVolumeIntoForms)
+    console.error('[dsh-perlica-ding] persisting volume through the host settings form')
+  }
+
+  /**
+   * Write one volume through SettingsForms. A concurrent settings-page save
+   * bumps the revision under us; that is the only conflict worth retrying.
+   */
+  const writeFormsVolume = async (next) => {
+    const row = describeForms()
+    if (!row) throw new Error('DSH 设置服务尚未就绪，请稍后重试')
+    try {
+      await formsService.update(SETTINGS_NS, { volume: next }, row.revision)
+    } catch (error) {
+      const detail = String((error && error.code) || '') + ' ' + String((error && error.message) || '')
+      if (!/SETTINGS_CONFLICT|changed since it was read/.test(detail)) throw error
+      const fresh = describeForms()
+      if (!fresh) throw error
+      await formsService.update(SETTINGS_NS, { volume: next }, fresh.revision)
+    }
+    formsVolume = next
+  }
+
   const registerVolumeSettings = (settingsService) => {
-    if (volumeScope || fileVolumeLoaded) return
-    if (!settingsService || typeof settingsService.register !== 'function') {
-      // Hosts like DSH 0.2 expose a settings service without `register`.
+    if (volumeScope || formsService || fileVolumeLoaded) return
+    if (!settingsService) {
+      useFileStore()
+      return
+    }
+    if (typeof settingsService.describe === 'function' && typeof settingsService.update === 'function') {
+      useFormsStore(settingsService)
+      return
+    }
+    if (typeof settingsService.register !== 'function') {
+      // A settings service that is neither a namespace provider nor a form.
       useFileStore()
       return
     }
     try {
       volumeScope = settingsService.register(
-        'dsh-perlica-ding',
+        SETTINGS_NS,
         z.object({ volume: z.number().min(0).max(100).default(100) }),
-        { base: { volume: cfg.volume }, applies: 'live' },
+        { base: { volume: configVolume() }, applies: 'live' },
       )
       // Carry over a value the user picked before the namespace existed.
       if (runtimeVolume !== null) {
@@ -347,8 +502,14 @@ export function apply(ctx, config) {
     }
   }
 
-  /** Effective volume: settings namespace -> file -> runtime -> config. */
+  /** Effective volume: settings form -> settings namespace -> file -> runtime -> config. */
   const currentVolume = () => {
+    if (formsService) {
+      const row = describeForms()
+      const value = row && row.value && row.value.volume
+      if (typeof value === 'number' && Number.isFinite(value)) formsVolume = clampVolume(value)
+      if (formsVolume !== null) return formsVolume
+    }
     if (volumeScope) {
       try {
         const value = volumeScope.get()
@@ -362,14 +523,18 @@ export function apply(ctx, config) {
       if (fileVolume !== null) return fileVolume
     }
     if (runtimeVolume !== null) return runtimeVolume
-    return cfg.volume
+    return configVolume()
   }
 
   /** Whether this environment can store the volume across restarts. */
-  const canPersist = () => !!(volumeScope || fileVolumeLoaded)
+  const canPersist = () => !!(formsService || volumeScope || fileVolumeLoaded)
 
   /** Store one volume value through the active tier. Reports failures. */
   const storeVolume = async (next) => {
+    if (formsService) {
+      await writeFormsVolume(next)
+      return true
+    }
     if (volumeScope) {
       await volumeScope.update({ volume: next })
       return true
